@@ -10,10 +10,10 @@
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
-  "author": "IRON-M4N",
+  "author": "mr-izu",
   "license": "MIT",
   "dependencies": {
-    "baileys": "6.7.18",
+    "baileys": "6.7.19",
     "async-mutex": "^0.5.0",
     "express": "^4.21.1",
     "pg": "8.16.3",
