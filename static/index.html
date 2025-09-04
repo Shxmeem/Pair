@@ -35,7 +35,7 @@
                 var trim = cut(inp);
 
                 try {
-                    var res = await fetch(`/pair?code=${trim}`);
+                    var res = await fetch(`/api/pair?code=${trim}`);
                     var data = await res.json();
 
                     if (res.ok) {
