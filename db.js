@@ -1,4 +1,4 @@
-// mega.js
+// db.js
 // Replaces Mega storage with PostgreSQL storage using only suffix-based identifiers.
 
 const { Pool } = require('pg');
