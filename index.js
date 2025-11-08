@@ -10,7 +10,7 @@ const {
     makeCacheableSignalKeyStore,
     DisconnectReason
 } = require('baileys');
-const { upload } = require('./mega');       // now backed by PostgreSQL
+const { upload } = require('./db');       // now backed by PostgreSQL
 const { Mutex } = require('async-mutex');
 const config = require('./config');
 const path = require('path');
