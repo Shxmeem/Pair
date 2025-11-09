@@ -8,9 +8,10 @@ const {
     delay,
     Browsers,
     makeCacheableSignalKeyStore,
-    DisconnectReason
+    DisconnectReason,
+    fetchLatestBaileysVersion // ADD THIS
 } = require('baileys');
-const { upload } = require('./db');       // now backed by PostgreSQL
+const { upload } = require('./db');
 const { Mutex } = require('async-mutex');
 const config = require('./config');
 const path = require('path');
@@ -29,39 +30,37 @@ async function connector(Num, res) {
     }
     var { state, saveCreds } = await useMultiFileAuthState(sessionDir);
 
+    // ADD VERSION FETCHING
+    const { version: waVersion, isLatest } = await fetchLatestBaileysVersion();
+
     session = makeWASocket({
+        version: waVersion, // ADD THIS LINE
         auth: {
             creds: state.creds,
             keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'fatal' }).child({ level: 'fatal' }))
         },
-        // printQRInTerminal: false,
         logger: pino({ level: 'fatal' }).child({ level: 'fatal' }),
         browser: Browsers.macOS("Safari"),
         markOnlineOnConnect: true,
         msgRetryCounterCache
     });
 
-    if (!session.authState.creds.registered) {
-        await delay(1500);
-        Num = Num.replace(/[^0-9]/g, '');
-        var code = await session.requestPairingCode(Num);
-        if (!res.headersSent) {
-            res.send({ code: code?.match(/.{1,4}/g)?.join('-') });
-        }
-    }
+    let pairingRequested = false;
 
     session.ev.on('creds.update', async () => {
         await saveCreds();
     });
 
     session.ev.on('connection.update', async (update) => {
-        var { connection, lastDisconnect } = update;
+        var { connection, lastDisconnect, qr } = update;
+        
         if (connection === 'open') {
             console.log('Connected successfully');
-            await delay(5000);
-            var myr = await session.sendMessage(session.user.id, { text: `${config.MESSAGE}` });
-            var pth = './session/creds.json';
+            await delay(2000);
+            
             try {
+                var myr = await session.sendMessage(session.user.id, { text: `${config.MESSAGE}` });
+                var pth = './session/creds.json';
                 var sID = await upload(pth);
                 await session.sendMessage(
                     session.user.id,
@@ -69,16 +68,36 @@ async function connector(Num, res) {
                     { quoted: myr }
                 );
             } catch (error) {
-                console.error('Error uploading session to Postgres:', error);
+                console.error('Error:', error);
             } finally {
+                await delay(3000);
                 const dirPath = path.join(__dirname, './session');
                 if (fs.existsSync(dirPath)) {
-                    fs.rmSync(dirPath, { recursive: true, force: true });  // ✅ Replaced deprecated rmdirSync
+                    fs.rmSync(dirPath, { recursive: true, force: true });
                 }
+                session.end();
             }
-        } else if (connection === 'close') {
+        } 
+        else if (connection === 'close') {
             var reason = lastDisconnect?.error?.output?.statusCode;
             reconn(reason);
+        }
+        // ADD PROPER PAIRING CODE REQUEST
+        else if (connection === 'connecting' && !session.authState.creds.registered && !pairingRequested) {
+            pairingRequested = true;
+            await delay(3000);
+            Num = Num.replace(/[^0-9]/g, '');
+            try {
+                var code = await session.requestPairingCode(Num);
+                if (!res.headersSent) {
+                    res.send({ code: code?.match(/.{1,4}/g)?.join('-') });
+                }
+            } catch (error) {
+                console.error('Pairing code error:', error);
+                if (!res.headersSent) {
+                    res.status(500).json({ error: "Failed to get pairing code" });
+                }
+            }
         }
     });
 }
@@ -86,7 +105,7 @@ async function connector(Num, res) {
 function reconn(reason) {
     if ([DisconnectReason.connectionLost, DisconnectReason.connectionClosed, DisconnectReason.restartRequired].includes(reason)) {
         console.log('Connection lost, reconnecting...');
-        connector();
+        setTimeout(() => connector(), 5000);
     } else {
         console.log(`Disconnected! reason: ${reason}`);
         session.end();
