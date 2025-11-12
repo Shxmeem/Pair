@@ -22,6 +22,28 @@ const msgRetryCounterCache = new NodeCache();
 const mutex = new Mutex();
 app.use(express.static(path.join(__dirname, 'static')));
 
+// Function to convert Buffer objects to base64 strings for proper JSON serialization
+function prepareSessionData(sessionData) {
+    const data = JSON.parse(sessionData);
+    
+    function convertBuffers(obj) {
+        if (obj && typeof obj === 'object') {
+            if (obj.type === 'Buffer' && Array.isArray(obj.data)) {
+                return Buffer.from(obj.data).toString('base64');
+            }
+            
+            for (let key in obj) {
+                if (obj.hasOwnProperty(key)) {
+                    obj[key] = convertBuffers(obj[key]);
+                }
+            }
+        }
+        return obj;
+    }
+    
+    return convertBuffers(data);
+}
+
 async function connector(Num, res) {
     var sessionDir = './session';
     if (!fs.existsSync(sessionDir)) {
@@ -64,11 +86,30 @@ async function connector(Num, res) {
                 if (fs.existsSync(pth)) {
                     const sessionData = fs.readFileSync(pth, 'utf8');
                     
+                    // Parse and prepare the session data for proper JSON serialization
+                    const preparedData = prepareSessionData(sessionData);
+                    const cleanSessionJSON = JSON.stringify(preparedData, null, 2);
+                    
                     // Send the JSON as plain text
                     await session.sendMessage(
                         session.user.id,
                         { 
-                            text: `*Session Data (JSON):*\n\n\`\`\`json\n${sessionData}\n\`\`\`` 
+                            text: `*Session Data (JSON):*\n\n\`\`\`json\n${cleanSessionJSON}\n\`\`\`` 
+                        },
+                        { quoted: myr }
+                    );
+                    
+                    // Also save the cleaned JSON to a file for easy download
+                    const cleanFilePath = './session/cleaned_creds.json';
+                    fs.writeFileSync(cleanFilePath, cleanSessionJSON);
+                    
+                    // Send the file as well for easy download
+                    await session.sendMessage(
+                        session.user.id,
+                        { 
+                            document: fs.readFileSync(cleanFilePath),
+                            fileName: 'session.json',
+                            mimetype: 'application/json'
                         },
                         { quoted: myr }
                     );
