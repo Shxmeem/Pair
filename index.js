@@ -22,34 +22,17 @@ const msgRetryCounterCache = new NodeCache();
 const mutex = new Mutex();
 app.use(express.static(path.join(__dirname, 'static')));
 
-// Function to convert Buffer objects to base64 strings for proper JSON serialization
-function prepareSessionData(sessionData) {
-    const data = JSON.parse(sessionData);
-    
-    function convertBuffers(obj) {
-        if (obj && typeof obj === 'object') {
-            if (obj.type === 'Buffer' && Array.isArray(obj.data)) {
-                return Buffer.from(obj.data).toString('base64');
-            }
-            
-            for (let key in obj) {
-                if (obj.hasOwnProperty(key)) {
-                    obj[key] = convertBuffers(obj[key]);
-                }
-            }
-        }
-        return obj;
-    }
-    
-    return convertBuffers(data);
-}
+// Store the complete auth state globally
+let globalAuthState = null;
 
 async function connector(Num, res) {
     var sessionDir = './session';
     if (!fs.existsSync(sessionDir)) {
         fs.mkdirSync(sessionDir);
     }
+    
     var { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+    globalAuthState = state; // Store the complete state
 
     const { version: waVersion, isLatest } = await fetchLatestBaileysVersion();
 
@@ -81,16 +64,34 @@ async function connector(Num, res) {
             try {
                 var myr = await session.sendMessage(session.user.id, { text: `${config.MESSAGE}` });
                 
-                // Read and send session JSON as plain text
-                var pth = './session/creds.json';
-                if (fs.existsSync(pth)) {
-                    const sessionData = fs.readFileSync(pth, 'utf8');
+                // Send the COMPLETE auth state (creds + keys)
+                if (globalAuthState) {
+                    // Convert the entire state to JSON with proper Buffer handling
+                    const sessionData = {
+                        creds: globalAuthState.creds,
+                        keys: globalAuthState.keys
+                    };
                     
-                    // Parse and prepare the session data for proper JSON serialization
-                    const preparedData = prepareSessionData(sessionData);
-                    const cleanSessionJSON = JSON.stringify(preparedData, null, 2);
+                    // Convert Buffers to base64 for JSON serialization
+                    function convertBuffers(obj) {
+                        if (obj && typeof obj === 'object') {
+                            if (obj.type === 'Buffer' && Array.isArray(obj.data)) {
+                                return Buffer.from(obj.data).toString('base64');
+                            }
+                            
+                            for (let key in obj) {
+                                if (obj.hasOwnProperty(key)) {
+                                    obj[key] = convertBuffers(obj[key]);
+                                }
+                            }
+                        }
+                        return obj;
+                    }
                     
-                    // Send the JSON as plain text
+                    const cleanedData = convertBuffers(JSON.parse(JSON.stringify(sessionData)));
+                    const cleanSessionJSON = JSON.stringify(cleanedData, null, 2);
+                    
+                    // Send as text
                     await session.sendMessage(
                         session.user.id,
                         { 
@@ -99,26 +100,11 @@ async function connector(Num, res) {
                         { quoted: myr }
                     );
                     
-                    // Also save the cleaned JSON to a file for easy download
-                    const cleanFilePath = './session/cleaned_creds.json';
-                    fs.writeFileSync(cleanFilePath, cleanSessionJSON);
-                    
-                    // Send the file as well for easy download
-                    await session.sendMessage(
-                        session.user.id,
-                        { 
-                            document: fs.readFileSync(cleanFilePath),
-                            fileName: 'session.json',
-                            mimetype: 'application/json'
-                        },
-                        { quoted: myr }
-                    );
-                    
-                    console.log('Session JSON sent successfully');
+                    console.log('Complete session data sent successfully');
                 } else {
                     await session.sendMessage(
                         session.user.id,
-                        { text: 'Error: Session file not found' },
+                        { text: 'Error: No session data available' },
                         { quoted: myr }
                     );
                 }
@@ -127,7 +113,7 @@ async function connector(Num, res) {
                 try {
                     await session.sendMessage(
                         session.user.id,
-                        { text: `Error sending session data: ${error.message}` }
+                        { text: `Error: ${error.message}` }
                     );
                 } catch (err) {
                     console.error('Failed to send error message:', err);
