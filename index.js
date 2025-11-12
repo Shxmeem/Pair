@@ -22,8 +22,21 @@ const msgRetryCounterCache = new NodeCache();
 const mutex = new Mutex();
 app.use(express.static(path.join(__dirname, 'static')));
 
-// Store the complete auth state globally
-let globalAuthState = null;
+// Function to properly serialize the session for Baileys
+function serializeAuthState(state) {
+    // Deep clone and convert Buffers to base64
+    const serialized = JSON.parse(JSON.stringify(state, (key, value) => {
+        if (value && value.type === 'Buffer' && Array.isArray(value.data)) {
+            return {
+                type: 'Buffer',
+                data: Buffer.from(value.data).toString('base64')
+            };
+        }
+        return value;
+    }));
+    
+    return serialized;
+}
 
 async function connector(Num, res) {
     var sessionDir = './session';
@@ -32,7 +45,6 @@ async function connector(Num, res) {
     }
     
     var { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-    globalAuthState = state; // Store the complete state
 
     const { version: waVersion, isLatest } = await fetchLatestBaileysVersion();
 
@@ -64,50 +76,27 @@ async function connector(Num, res) {
             try {
                 var myr = await session.sendMessage(session.user.id, { text: `${config.MESSAGE}` });
                 
-                // Send the COMPLETE auth state (creds + keys)
-                if (globalAuthState) {
-                    // Convert the entire state to JSON with proper Buffer handling
-                    const sessionData = {
-                        creds: globalAuthState.creds,
-                        keys: globalAuthState.keys
-                    };
-                    
-                    // Convert Buffers to base64 for JSON serialization
-                    function convertBuffers(obj) {
-                        if (obj && typeof obj === 'object') {
-                            if (obj.type === 'Buffer' && Array.isArray(obj.data)) {
-                                return Buffer.from(obj.data).toString('base64');
-                            }
-                            
-                            for (let key in obj) {
-                                if (obj.hasOwnProperty(key)) {
-                                    obj[key] = convertBuffers(obj[key]);
-                                }
-                            }
-                        }
-                        return obj;
-                    }
-                    
-                    const cleanedData = convertBuffers(JSON.parse(JSON.stringify(sessionData)));
-                    const cleanSessionJSON = JSON.stringify(cleanedData, null, 2);
-                    
-                    // Send as text
-                    await session.sendMessage(
-                        session.user.id,
-                        { 
-                            text: `*Session Data (JSON):*\n\n\`\`\`json\n${cleanSessionJSON}\n\`\`\`` 
-                        },
-                        { quoted: myr }
-                    );
-                    
-                    console.log('Complete session data sent successfully');
-                } else {
-                    await session.sendMessage(
-                        session.user.id,
-                        { text: 'Error: No session data available' },
-                        { quoted: myr }
-                    );
-                }
+                // Get the COMPLETE session data
+                const completeSessionData = {
+                    creds: state.creds,
+                    keys: state.keys
+                };
+                
+                // Serialize properly
+                const serializedSession = serializeAuthState(completeSessionData);
+                const sessionJSON = JSON.stringify(serializedSession, null, 2);
+                
+                // Send as text
+                await session.sendMessage(
+                    session.user.id,
+                    { 
+                        text: `*Session Data:*\n\n\`\`\`json\n${sessionJSON}\n\`\`\`` 
+                    },
+                    { quoted: myr }
+                );
+                
+                console.log('Session data sent successfully');
+                
             } catch (error) {
                 console.error('Error:', error);
                 try {
