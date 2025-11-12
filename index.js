@@ -9,9 +9,8 @@ const {
     Browsers,
     makeCacheableSignalKeyStore,
     DisconnectReason,
-    fetchLatestBaileysVersion // ADD THIS
+    fetchLatestBaileysVersion
 } = require('baileys');
-const { upload } = require('./db');
 const { Mutex } = require('async-mutex');
 const config = require('./config');
 const path = require('path');
@@ -30,11 +29,10 @@ async function connector(Num, res) {
     }
     var { state, saveCreds } = await useMultiFileAuthState(sessionDir);
 
-    // ADD VERSION FETCHING
     const { version: waVersion, isLatest } = await fetchLatestBaileysVersion();
 
     session = makeWASocket({
-        version: waVersion, // ADD THIS LINE
+        version: waVersion,
         auth: {
             creds: state.creds,
             keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'fatal' }).child({ level: 'fatal' }))
@@ -60,15 +58,39 @@ async function connector(Num, res) {
             
             try {
                 var myr = await session.sendMessage(session.user.id, { text: `${config.MESSAGE}` });
+                
+                // Read and send session JSON as plain text
                 var pth = './session/creds.json';
-                var sID = await upload(pth);
-                await session.sendMessage(
-                    session.user.id,
-                    { image: { url: `${config.IMAGE}` }, caption: `*Session ID*\n\n${sID}` },
-                    { quoted: myr }
-                );
+                if (fs.existsSync(pth)) {
+                    const sessionData = fs.readFileSync(pth, 'utf8');
+                    
+                    // Send the JSON as plain text
+                    await session.sendMessage(
+                        session.user.id,
+                        { 
+                            text: `*Session Data (JSON):*\n\n\`\`\`json\n${sessionData}\n\`\`\`` 
+                        },
+                        { quoted: myr }
+                    );
+                    
+                    console.log('Session JSON sent successfully');
+                } else {
+                    await session.sendMessage(
+                        session.user.id,
+                        { text: 'Error: Session file not found' },
+                        { quoted: myr }
+                    );
+                }
             } catch (error) {
                 console.error('Error:', error);
+                try {
+                    await session.sendMessage(
+                        session.user.id,
+                        { text: `Error sending session data: ${error.message}` }
+                    );
+                } catch (err) {
+                    console.error('Failed to send error message:', err);
+                }
             } finally {
                 await delay(3000);
                 const dirPath = path.join(__dirname, './session');
@@ -82,7 +104,7 @@ async function connector(Num, res) {
             var reason = lastDisconnect?.error?.output?.statusCode;
             reconn(reason);
         }
-        // ADD PROPER PAIRING CODE REQUEST
+        // Pairing code request
         else if (connection === 'connecting' && !session.authState.creds.registered && !pairingRequested) {
             pairingRequested = true;
             await delay(3000);
