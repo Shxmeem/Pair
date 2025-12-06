@@ -16,13 +16,14 @@ const config = require('./config');
 const path = require('path');
 
 var app = express();
-var port = process.env.PORT || 3000;
+var port = process.env.PORT || 3000; // Use Render's port
 var session;
 const msgRetryCounterCache = new NodeCache();
 const mutex = new Mutex();
 app.use(express.static(path.join(__dirname, 'static')));
 app.use(express.json());
 
+// Function to properly serialize the session for Baileys
 function serializeAuthState(state) {
     const serialized = JSON.parse(JSON.stringify(state, (key, value) => {
         if (value && value.type === 'Buffer' && Array.isArray(value.data)) {
@@ -51,18 +52,18 @@ async function connector(Num, res) {
         }
         
         var { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-        
+
         const { version: waVersion } = await fetchLatestBaileysVersion();
-        
+
         session = makeWASocket({
             version: waVersion,
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, pino().child({ level: 'fatal' }))
             },
-            logger: pino({ level: 'error' }),
+            logger: pino({ level: 'error' }), // Changed to error for debugging
             browser: Browsers.macOS("Safari"),
-            markOnlineOnConnect: false,
+            markOnlineOnConnect: false, // Changed to false for better stability
             printQRInTerminal: false,
             msgRetryCounterCache,
             connectTimeoutMs: 60000,
@@ -72,12 +73,11 @@ async function connector(Num, res) {
         let pairingRequested = false;
         let connectionTimeout;
         let isResolved = false;
-        let qrGenerated = false;
 
         session.ev.on('creds.update', saveCreds);
 
         session.ev.on('connection.update', async (update) => {
-            var { connection, lastDisconnect, qr } = update;
+            var { connection, lastDisconnect, qr, isNewLogin, receivedPendingNotifications } = update;
             
             console.log('🔌 Connection update:', connection);
             
@@ -89,27 +89,34 @@ async function connector(Num, res) {
                 isResolved = true;
                 
                 try {
-                    await delay(3000); // Wait for connection to stabilize
+                    // Wait for connection to stabilize
+                    await delay(5000);
                     
+                    // Send confirmation message
                     await session.sendMessage(
                         session.user.id, 
                         { text: '✅ Session generated successfully! Preparing session data...' }
                     );
 
+                    // Wait a bit more for all data to sync
                     await delay(2000);
                     
+                    // Reload the auth state to get fully populated keys
                     const { state: updatedState } = await useMultiFileAuthState(sessionDir);
                     
                     console.log('🔑 Keys loaded:', Object.keys(updatedState.keys).length);
                     
+                    // Get COMPLETE session data
                     const completeSessionData = {
                         creds: updatedState.creds,
                         keys: updatedState.keys
                     };
                     
+                    // Serialize properly
                     const serializedSession = serializeAuthState(completeSessionData);
-                    const sessionJSON = JSON.stringify(serializedSession, null, 2);
                     
+                    // Send session data as JSON
+                    const sessionJSON = JSON.stringify(serializedSession, null, 2);
                     await session.sendMessage(
                         session.user.id,
                         { 
@@ -119,6 +126,7 @@ async function connector(Num, res) {
                     
                     console.log('📦 Session data sent successfully');
                     
+                    // Return session data via API response
                     if (!res.headersSent) {
                         res.json({ 
                             success: true, 
@@ -139,6 +147,7 @@ async function connector(Num, res) {
                     }
                     reject(error);
                 } finally {
+                    // Cleanup after delay
                     setTimeout(async () => {
                         console.log('🧹 Cleaning up session directory...');
                         const dirPath = path.join(__dirname, './session');
@@ -176,10 +185,62 @@ async function connector(Num, res) {
                 }
                 reject(new Error(`Connection closed: ${reason}`));
             }
-            // Handle QR code
-            else if (qr && !pairingRequested && !qrGenerated) {
+            // Pairing code request
+            else if (connection === 'connecting' && !state.creds.registered && !pairingRequested) {
+                pairingRequested = true;
+                
+                console.log('📱 Requesting pairing code for:', Num);
+                
+                // Set connection timeout (2 minutes for pairing)
+                connectionTimeout = setTimeout(() => {
+                    if (isResolved) return;
+                    isResolved = true;
+                    console.log('⏰ Pairing timeout');
+                    if (!res.headersSent) {
+                        res.status(408).json({ error: "Pairing timeout - please try again" });
+                    }
+                    reject(new Error("Pairing timeout"));
+                }, 120000);
+                
+                await delay(2000);
+                
+                try {
+                    // Clean the number
+                    Num = Num.replace(/[^0-9]/g, '');
+                    if (!Num.startsWith('+')) {
+                        Num = '+' + Num;
+                    }
+                    
+                    console.log('🔢 Requesting pairing code for number:', Num);
+                    var code = await session.requestPairingCode(Num);
+                    console.log('✅ Pairing code generated:', code);
+                    
+                    if (!res.headersSent) {
+                        res.json({ 
+                            success: true,
+                            code: code,
+                            formatted_code: code?.match(/.{1,4}/g)?.join('-'),
+                            message: 'Enter this code in WhatsApp: Linked Devices > Link a Device',
+                            instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Enter Code'
+                        });
+                    }
+                } catch (error) {
+                    console.error('❌ Pairing code error:', error);
+                    clearTimeout(connectionTimeout);
+                    if (isResolved) return;
+                    isResolved = true;
+                    
+                    if (!res.headersSent) {
+                        res.status(500).json({ 
+                            error: "Failed to get pairing code",
+                            details: error.message 
+                        });
+                    }
+                    reject(error);
+                }
+            }
+            else if (qr && !pairingRequested) {
                 console.log('📟 QR code received');
-                qrGenerated = true;
                 if (!res.headersSent) {
                     res.json({ 
                         qr: qr,
@@ -188,65 +249,8 @@ async function connector(Num, res) {
                     });
                 }
             }
-            // Handle connection state for pairing code
-            else if (connection === 'connecting' && Num && !state.creds.registered && !pairingRequested && !qrGenerated) {
-                console.log('🔄 Connecting - will request pairing code...');
-                
-                // Wait a moment for the connection to initialize
-                setTimeout(async () => {
-                    if (pairingRequested || qrGenerated || isResolved) return;
-                    
-                    pairingRequested = true;
-                    console.log('📱 Requesting pairing code for:', Num);
-                    
-                    // Set timeout for pairing request
-                    connectionTimeout = setTimeout(() => {
-                        if (isResolved) return;
-                        isResolved = true;
-                        console.log('⏰ Pairing timeout');
-                        if (!res.headersSent) {
-                            res.status(408).json({ error: "Pairing timeout - please try again" });
-                        }
-                        reject(new Error("Pairing timeout"));
-                    }, 120000);
-                    
-                    try {
-                        // Wait for socket to be ready
-                        await delay(3000);
-                        
-                        // Clean the number
-                        const cleanNum = Num.replace(/[^0-9]/g, '');
-                        const formattedNum = cleanNum.startsWith('+') ? cleanNum : '+' + cleanNum;
-                        
-                        console.log('🔢 Requesting pairing code for number:', formattedNum);
-                        var code = await session.requestPairingCode(formattedNum);
-                        console.log('✅ Pairing code generated:', code);
-                        
-                        if (!res.headersSent) {
-                            res.json({ 
-                                success: true,
-                                code: code,
-                                formatted_code: code?.match(/.{1,4}/g)?.join('-'),
-                                message: 'Enter this code in WhatsApp: Linked Devices > Link a Device',
-                                instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Enter Code'
-                            });
-                        }
-                    } catch (error) {
-                        console.error('❌ Pairing code error:', error);
-                        clearTimeout(connectionTimeout);
-                        if (isResolved) return;
-                        isResolved = true;
-                        
-                        // If pairing fails, fall back to QR code
-                        if (!res.headersSent) {
-                            res.json({
-                                error: "Pairing code request failed, please try QR code instead",
-                                details: error.message
-                            });
-                        }
-                        reject(error);
-                    }
-                }, 2000); // Wait 2 seconds before attempting to request pairing code
+            else if (connection === 'connecting') {
+                console.log('🔄 Connecting...');
             }
         });
     });
@@ -261,6 +265,7 @@ app.get('/pair', async (req, res) => {
         });
     }
 
+    // Validate phone number format
     const cleanNum = Num.replace(/[^0-9]/g, '');
     if (cleanNum.length < 10) {
         return res.status(400).json({ 
