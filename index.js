@@ -54,7 +54,6 @@ async function connector(Num, res) {
         
         const { version: waVersion } = await fetchLatestBaileysVersion();
         
-        // Create socket first (like the second code does)
         session = makeWASocket({
             version: waVersion,
             auth: {
@@ -73,7 +72,7 @@ async function connector(Num, res) {
         let pairingRequested = false;
         let connectionTimeout;
         let isResolved = false;
-        let isConnected = false;
+        let qrGenerated = false;
 
         session.ev.on('creds.update', saveCreds);
 
@@ -84,14 +83,13 @@ async function connector(Num, res) {
             
             if (connection === 'open') {
                 console.log('✅ Connected successfully');
-                isConnected = true;
                 clearTimeout(connectionTimeout);
                 
                 if (isResolved) return;
                 isResolved = true;
                 
                 try {
-                    await delay(5000);
+                    await delay(3000); // Wait for connection to stabilize
                     
                     await session.sendMessage(
                         session.user.id, 
@@ -178,8 +176,10 @@ async function connector(Num, res) {
                 }
                 reject(new Error(`Connection closed: ${reason}`));
             }
-            else if (qr && !pairingRequested) {
+            // Handle QR code
+            else if (qr && !pairingRequested && !qrGenerated) {
                 console.log('📟 QR code received');
+                qrGenerated = true;
                 if (!res.headersSent) {
                     res.json({ 
                         qr: qr,
@@ -188,67 +188,67 @@ async function connector(Num, res) {
                     });
                 }
             }
-            else if (connection === 'connecting') {
-                console.log('🔄 Connecting...');
+            // Handle connection state for pairing code
+            else if (connection === 'connecting' && Num && !state.creds.registered && !pairingRequested && !qrGenerated) {
+                console.log('🔄 Connecting - will request pairing code...');
+                
+                // Wait a moment for the connection to initialize
+                setTimeout(async () => {
+                    if (pairingRequested || qrGenerated || isResolved) return;
+                    
+                    pairingRequested = true;
+                    console.log('📱 Requesting pairing code for:', Num);
+                    
+                    // Set timeout for pairing request
+                    connectionTimeout = setTimeout(() => {
+                        if (isResolved) return;
+                        isResolved = true;
+                        console.log('⏰ Pairing timeout');
+                        if (!res.headersSent) {
+                            res.status(408).json({ error: "Pairing timeout - please try again" });
+                        }
+                        reject(new Error("Pairing timeout"));
+                    }, 120000);
+                    
+                    try {
+                        // Wait for socket to be ready
+                        await delay(3000);
+                        
+                        // Clean the number
+                        const cleanNum = Num.replace(/[^0-9]/g, '');
+                        const formattedNum = cleanNum.startsWith('+') ? cleanNum : '+' + cleanNum;
+                        
+                        console.log('🔢 Requesting pairing code for number:', formattedNum);
+                        var code = await session.requestPairingCode(formattedNum);
+                        console.log('✅ Pairing code generated:', code);
+                        
+                        if (!res.headersSent) {
+                            res.json({ 
+                                success: true,
+                                code: code,
+                                formatted_code: code?.match(/.{1,4}/g)?.join('-'),
+                                message: 'Enter this code in WhatsApp: Linked Devices > Link a Device',
+                                instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Enter Code'
+                            });
+                        }
+                    } catch (error) {
+                        console.error('❌ Pairing code error:', error);
+                        clearTimeout(connectionTimeout);
+                        if (isResolved) return;
+                        isResolved = true;
+                        
+                        // If pairing fails, fall back to QR code
+                        if (!res.headersSent) {
+                            res.json({
+                                error: "Pairing code request failed, please try QR code instead",
+                                details: error.message
+                            });
+                        }
+                        reject(error);
+                    }
+                }, 2000); // Wait 2 seconds before attempting to request pairing code
             }
         });
-
-        // CRITICAL FIX: Request pairing code OUTSIDE the event listener
-        // This mimics the second code's approach
-        if (Num && !state.creds.registered && !pairingRequested) {
-            pairingRequested = true;
-            
-            console.log('📱 Starting pairing process for:', Num);
-            
-            // Set timeout for pairing request
-            connectionTimeout = setTimeout(() => {
-                if (isResolved) return;
-                isResolved = true;
-                console.log('⏰ Pairing timeout');
-                if (!res.headersSent) {
-                    res.status(408).json({ error: "Pairing timeout - please try again" });
-                }
-                reject(new Error("Pairing timeout"));
-            }, 120000);
-            
-            try {
-                // Wait for socket to initialize (like second code)
-                await delay(5000);
-                
-                // Clean the number
-                Num = Num.replace(/[^0-9]/g, '');
-                if (!Num.startsWith('+')) {
-                    Num = '+' + Num;
-                }
-                
-                console.log('🔢 Requesting pairing code for number:', Num);
-                var code = await session.requestPairingCode(Num);
-                console.log('✅ Pairing code generated:', code);
-                
-                if (!res.headersSent) {
-                    res.json({ 
-                        success: true,
-                        code: code,
-                        formatted_code: code?.match(/.{1,4}/g)?.join('-'),
-                        message: 'Enter this code in WhatsApp: Linked Devices > Link a Device',
-                        instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Enter Code'
-                    });
-                }
-            } catch (error) {
-                console.error('❌ Pairing code error:', error);
-                clearTimeout(connectionTimeout);
-                if (isResolved) return;
-                isResolved = true;
-                
-                if (!res.headersSent) {
-                    res.status(500).json({ 
-                        error: "Failed to get pairing code",
-                        details: error.message 
-                    });
-                }
-                reject(error);
-            }
-        }
     });
 }
 
