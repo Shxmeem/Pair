@@ -16,14 +16,13 @@ const config = require('./config');
 const path = require('path');
 
 var app = express();
-var port = process.env.PORT || 3000; // Use Render's port
+var port = process.env.PORT || 3000;
 var session;
 const msgRetryCounterCache = new NodeCache();
 const mutex = new Mutex();
 app.use(express.static(path.join(__dirname, 'static')));
 app.use(express.json());
 
-// Function to properly serialize the session for Baileys
 function serializeAuthState(state) {
     const serialized = JSON.parse(JSON.stringify(state, (key, value) => {
         if (value && value.type === 'Buffer' && Array.isArray(value.data)) {
@@ -52,18 +51,19 @@ async function connector(Num, res) {
         }
         
         var { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-
+        
         const { version: waVersion } = await fetchLatestBaileysVersion();
-
+        
+        // Create socket first (like the second code does)
         session = makeWASocket({
             version: waVersion,
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, pino().child({ level: 'fatal' }))
             },
-            logger: pino({ level: 'error' }), // Changed to error for debugging
+            logger: pino({ level: 'error' }),
             browser: Browsers.macOS("Safari"),
-            markOnlineOnConnect: false, // Changed to false for better stability
+            markOnlineOnConnect: false,
             printQRInTerminal: false,
             msgRetryCounterCache,
             connectTimeoutMs: 60000,
@@ -73,50 +73,45 @@ async function connector(Num, res) {
         let pairingRequested = false;
         let connectionTimeout;
         let isResolved = false;
+        let isConnected = false;
 
         session.ev.on('creds.update', saveCreds);
 
         session.ev.on('connection.update', async (update) => {
-            var { connection, lastDisconnect, qr, isNewLogin, receivedPendingNotifications } = update;
+            var { connection, lastDisconnect, qr } = update;
             
             console.log('🔌 Connection update:', connection);
             
             if (connection === 'open') {
                 console.log('✅ Connected successfully');
+                isConnected = true;
                 clearTimeout(connectionTimeout);
                 
                 if (isResolved) return;
                 isResolved = true;
                 
                 try {
-                    // Wait for connection to stabilize
                     await delay(5000);
                     
-                    // Send confirmation message
                     await session.sendMessage(
                         session.user.id, 
                         { text: '✅ Session generated successfully! Preparing session data...' }
                     );
 
-                    // Wait a bit more for all data to sync
                     await delay(2000);
                     
-                    // Reload the auth state to get fully populated keys
                     const { state: updatedState } = await useMultiFileAuthState(sessionDir);
                     
                     console.log('🔑 Keys loaded:', Object.keys(updatedState.keys).length);
                     
-                    // Get COMPLETE session data
                     const completeSessionData = {
                         creds: updatedState.creds,
                         keys: updatedState.keys
                     };
                     
-                    // Serialize properly
                     const serializedSession = serializeAuthState(completeSessionData);
-                    
-                    // Send session data as JSON
                     const sessionJSON = JSON.stringify(serializedSession, null, 2);
+                    
                     await session.sendMessage(
                         session.user.id,
                         { 
@@ -126,7 +121,6 @@ async function connector(Num, res) {
                     
                     console.log('📦 Session data sent successfully');
                     
-                    // Return session data via API response
                     if (!res.headersSent) {
                         res.json({ 
                             success: true, 
@@ -147,7 +141,6 @@ async function connector(Num, res) {
                     }
                     reject(error);
                 } finally {
-                    // Cleanup after delay
                     setTimeout(async () => {
                         console.log('🧹 Cleaning up session directory...');
                         const dirPath = path.join(__dirname, './session');
@@ -185,61 +178,6 @@ async function connector(Num, res) {
                 }
                 reject(new Error(`Connection closed: ${reason}`));
             }
-            // Pairing code request
-            else if (connection === 'connecting' && !state.creds.registered && !pairingRequested) {
-                pairingRequested = true;
-                
-                console.log('📱 Requesting pairing code for:', Num);
-                
-                // Set connection timeout (2 minutes for pairing)
-                connectionTimeout = setTimeout(() => {
-                    if (isResolved) return;
-                    isResolved = true;
-                    console.log('⏰ Pairing timeout');
-                    if (!res.headersSent) {
-                        res.status(408).json({ error: "Pairing timeout - please try again" });
-                    }
-                    reject(new Error("Pairing timeout"));
-                }, 120000);
-                
-                // Add delay before requesting pairing code (important fix)
-                await delay(5000);
-                
-                try {
-                    // Clean the number
-                    Num = Num.replace(/[^0-9]/g, '');
-                    if (!Num.startsWith('+')) {
-                        Num = '+' + Num;
-                    }
-                    
-                    console.log('🔢 Requesting pairing code for number:', Num);
-                    var code = await session.requestPairingCode(Num);
-                    console.log('✅ Pairing code generated:', code);
-                    
-                    if (!res.headersSent) {
-                        res.json({ 
-                            success: true,
-                            code: code,
-                            formatted_code: code?.match(/.{1,4}/g)?.join('-'),
-                            message: 'Enter this code in WhatsApp: Linked Devices > Link a Device',
-                            instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Enter Code'
-                        });
-                    }
-                } catch (error) {
-                    console.error('❌ Pairing code error:', error);
-                    clearTimeout(connectionTimeout);
-                    if (isResolved) return;
-                    isResolved = true;
-                    
-                    if (!res.headersSent) {
-                        res.status(500).json({ 
-                            error: "Failed to get pairing code",
-                            details: error.message 
-                        });
-                    }
-                    reject(error);
-                }
-            }
             else if (qr && !pairingRequested) {
                 console.log('📟 QR code received');
                 if (!res.headersSent) {
@@ -254,6 +192,63 @@ async function connector(Num, res) {
                 console.log('🔄 Connecting...');
             }
         });
+
+        // CRITICAL FIX: Request pairing code OUTSIDE the event listener
+        // This mimics the second code's approach
+        if (Num && !state.creds.registered && !pairingRequested) {
+            pairingRequested = true;
+            
+            console.log('📱 Starting pairing process for:', Num);
+            
+            // Set timeout for pairing request
+            connectionTimeout = setTimeout(() => {
+                if (isResolved) return;
+                isResolved = true;
+                console.log('⏰ Pairing timeout');
+                if (!res.headersSent) {
+                    res.status(408).json({ error: "Pairing timeout - please try again" });
+                }
+                reject(new Error("Pairing timeout"));
+            }, 120000);
+            
+            try {
+                // Wait for socket to initialize (like second code)
+                await delay(5000);
+                
+                // Clean the number
+                Num = Num.replace(/[^0-9]/g, '');
+                if (!Num.startsWith('+')) {
+                    Num = '+' + Num;
+                }
+                
+                console.log('🔢 Requesting pairing code for number:', Num);
+                var code = await session.requestPairingCode(Num);
+                console.log('✅ Pairing code generated:', code);
+                
+                if (!res.headersSent) {
+                    res.json({ 
+                        success: true,
+                        code: code,
+                        formatted_code: code?.match(/.{1,4}/g)?.join('-'),
+                        message: 'Enter this code in WhatsApp: Linked Devices > Link a Device',
+                        instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Enter Code'
+                    });
+                }
+            } catch (error) {
+                console.error('❌ Pairing code error:', error);
+                clearTimeout(connectionTimeout);
+                if (isResolved) return;
+                isResolved = true;
+                
+                if (!res.headersSent) {
+                    res.status(500).json({ 
+                        error: "Failed to get pairing code",
+                        details: error.message 
+                    });
+                }
+                reject(error);
+            }
+        }
     });
 }
 
@@ -266,7 +261,6 @@ app.get('/pair', async (req, res) => {
         });
     }
 
-    // Validate phone number format
     const cleanNum = Num.replace(/[^0-9]/g, '');
     if (cleanNum.length < 10) {
         return res.status(400).json({ 
