@@ -202,7 +202,8 @@ async function connector(Num, res) {
                     reject(new Error("Pairing timeout"));
                 }, 120000);
                 
-                await delay(2000);
+                // Add delay before requesting pairing code (important fix)
+                await delay(5000);
                 
                 try {
                     // Clean the number
