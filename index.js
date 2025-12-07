@@ -40,46 +40,19 @@ function cleanNumber(num) {
     return (num || '').replace(/\D+/g, '');
 }
 
-async function requestPairCodeWhenReady(sock, phone, res, setResolved) {
-    // wait for websocket to be open (readyState 1)
-    let attempts = 0;
-    while ((!sock.ws || sock.ws.readyState !== 1) && attempts < 10) {
-        await delay(300);
-        attempts++;
-    }
-    if (!sock.ws || sock.ws.readyState !== 1) {
-        throw new Error('Socket not open for pairing code');
-    }
-
-    const code = await sock.requestPairingCode(phone);
-    const formatted = code?.slice(0, 4) + '-' + code?.slice(4);
-
-    if (!res.headersSent) {
-        res.json({
-            success: true,
-            code,
-            formatted_code: formatted,
-            message: 'Enter this code in WhatsApp: Linked Devices > Link a Device',
-            instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Enter Code'
-        });
-    }
-
-    // only mark resolved for the HTTP request (not the whole socket lifecycle)
-    setResolved?.();
-}
-
 async function connector(rawNum, res) {
     return new Promise(async (resolve, reject) => {
         const sessionDir = './session';
 
-        // Always start with a fresh auth state to avoid stale creds/key mismatches
+        // Start with a fresh auth state to avoid stale creds/key mismatches
         if (fs.existsSync(sessionDir)) {
             fs.rmSync(sessionDir, { recursive: true, force: true });
         }
         fs.mkdirSync(sessionDir, { recursive: true });
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-        const { version: waVersion } = await fetchLatestBaileysVersion();
+        const { version: waVersion, isLatest } = await fetchLatestBaileysVersion();
+        console.log(`ℹ️ Using WA v${waVersion.join('.')}, isLatest: ${isLatest}`);
 
         session = makeWASocket({
             version: waVersion,
@@ -98,11 +71,42 @@ async function connector(rawNum, res) {
 
         let isResolved = false;
         let connectionTimeout;
-        let pairingRequested = false;
-
-        const markResolved = () => { isResolved = true; };
 
         session.ev.on('creds.update', saveCreds);
+
+        // AstroBridge-style: request pairing code right after socket creation
+        try {
+            if (!session.authState.creds.registered) {
+                const phone = cleanNumber(rawNum);
+                if (phone.length < 10) {
+                    throw new Error('Invalid phone number');
+                }
+                // tiny delay to allow initial handshake
+                await delay(500);
+                const code = await session.requestPairingCode(phone);
+                const formatted = code?.slice(0, 4) + '-' + code?.slice(4);
+
+                console.log('✅ Pairing code generated:', formatted);
+                if (!res.headersSent) {
+                    res.json({
+                        success: true,
+                        code,
+                        formatted_code: formatted,
+                        message: 'Enter this code in WhatsApp: Linked Devices > Link a Device',
+                        instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Enter Code'
+                    });
+                }
+            }
+        } catch (error) {
+            console.error('❌ Pairing code error:', error);
+            if (!res.headersSent) {
+                res.status(500).json({
+                    error: 'Failed to get pairing code',
+                    details: error.message
+                });
+            }
+            return reject(error);
+        }
 
         session.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect } = update;
@@ -114,13 +118,13 @@ async function connector(rawNum, res) {
                 isResolved = true;
 
                 try {
-                    await delay(5000);
+                    await delay(3000);
                     await session.sendMessage(
                         session.user.id,
                         { text: '✅ Session generated successfully! Preparing session data...' }
                     );
 
-                    await delay(2000);
+                    await delay(1500);
                     const { state: updatedState } = await useMultiFileAuthState(sessionDir);
                     const completeSessionData = {
                         creds: updatedState.creds,
@@ -184,28 +188,6 @@ async function connector(rawNum, res) {
                 }
                 reject(new Error(`Connection closed: ${reason}`));
             } else if (connection === 'connecting') {
-                // Fire pairing request once WS is ready
-                if (!pairingRequested && !state.creds.registered) {
-                    pairingRequested = true;
-                    console.log('📱 Requesting pairing code for:', rawNum);
-                    const phone = cleanNumber(rawNum);
-
-                    try {
-                        await requestPairCodeWhenReady(session, phone, res, () => { /* leave socket unresolved */ });
-                    } catch (error) {
-                        console.error('❌ Pairing code error:', error);
-                        clearTimeout(connectionTimeout);
-                        if (!isResolved && !res.headersSent) {
-                            res.status(500).json({
-                                error: 'Failed to get pairing code',
-                                details: error.message
-                            });
-                        }
-                        if (!isResolved) isResolved = true;
-                        return reject(error);
-                    }
-                }
-
                 if (!connectionTimeout) {
                     connectionTimeout = setTimeout(() => {
                         if (isResolved) return;
