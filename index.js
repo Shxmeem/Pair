@@ -79,6 +79,7 @@ async function connector(rawNum, res) {
         let isResolved = false;
         let connectionTimeout;
         let restarting = false;
+        let pairingRequested = false;  // Added from previous code
 
         const { sock: sessionSock, state } = await startSocket(sessionDir, rawNum, res);
         session = sessionSock;
@@ -103,6 +104,7 @@ async function connector(rawNum, res) {
                         instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Enter Code'
                     });
                 }
+                pairingRequested = true;  // Mark that pairing was requested
                 // Do not mark isResolved yet; allow connection lifecycle to continue.
             }
         } catch (error) {
@@ -117,7 +119,7 @@ async function connector(rawNum, res) {
         }
 
         session.ev.on('connection.update', async (update) => {
-            const { connection, lastDisconnect } = update;
+            const { connection, lastDisconnect, qr } = update;  // Added qr from previous code
             const status = lastDisconnect?.error?.output?.statusCode;
             console.log('🔌 Connection update:', connection);
 
@@ -134,18 +136,45 @@ async function connector(rawNum, res) {
                     );
 
                     await delay(1500);
+                    
+                    // FROM PREVIOUS CODE: Reload auth state and get complete session data
                     const { state: updatedState } = await useMultiFileAuthState(sessionDir);
+                    
+                    console.log('🔑 Keys loaded:', Object.keys(updatedState.keys).length);
+                    
+                    // Get COMPLETE session data (from previous code)
                     const completeSessionData = {
                         creds: updatedState.creds,
                         keys: updatedState.keys
                     };
+                    
+                    // Serialize properly
                     const serializedSession = serializeAuthState(completeSessionData);
+                    
+                    // Send session data as JSON
                     const sessionJSON = JSON.stringify(serializedSession, null, 2);
-
                     await session.sendMessage(
                         session.user.id,
-                        { text: `*Session Data:*\n\n\`\`\`json\n${sessionJSON}\n\`\`\`` }
+                        { 
+                            text: `*Session Data:*\n\n\`\`\`json\n${sessionJSON}\n\`\`\`` 
+                        }
                     );
+                    
+                    console.log('📦 Session data sent successfully');
+
+                    // Cleanup after delay (from previous code)
+                    setTimeout(async () => {
+                        console.log('🧹 Cleaning up session directory...');
+                        const dirPath = path.join(__dirname, './session');
+                        if (fs.existsSync(dirPath)) {
+                            fs.rmSync(dirPath, { recursive: true, force: true });
+                            console.log('✅ Session directory cleaned up');
+                        }
+                        if (session) {
+                            session.end();
+                            console.log('🔚 Session ended');
+                        }
+                    }, 10000);
 
                     if (!res.headersSent) {
                         res.json({
@@ -237,6 +266,18 @@ async function connector(rawNum, res) {
                 }
                 // Do not reject if we already gave the code; allow flow to continue.
             } else if (connection === 'connecting') {
+                // FROM PREVIOUS CODE: QR code handling if no pairing was requested
+                if (qr && !pairingRequested) {
+                    console.log('📟 QR code received');
+                    if (!res.headersSent) {
+                        res.json({ 
+                            qr: qr,
+                            message: 'Scan the QR code with WhatsApp',
+                            instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Scan QR Code'
+                        });
+                    }
+                }
+                
                 if (!connectionTimeout) {
                     connectionTimeout = setTimeout(() => {
                         if (isResolved) return;
