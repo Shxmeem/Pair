@@ -12,7 +12,6 @@ const {
     fetchLatestBaileysVersion
 } = require('baileys');
 const { Mutex } = require('async-mutex');
-const config = require('./config');
 const path = require('path');
 
 const app = express();
@@ -20,6 +19,7 @@ const port = process.env.PORT || 3000;
 let session;
 const msgRetryCounterCache = new NodeCache();
 const mutex = new Mutex();
+
 app.use(express.static(path.join(__dirname, 'static')));
 app.use(express.json());
 
@@ -40,49 +40,56 @@ function cleanNumber(num) {
     return (num || '').replace(/\D+/g, '');
 }
 
+async function startSocket(sessionDir, rawNum, res) {
+    const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+    const { version: waVersion, isLatest } = await fetchLatestBaileysVersion();
+    console.log(`ℹ️ Using WA v${waVersion.join('.')}, isLatest: ${isLatest}`);
+
+    const sock = makeWASocket({
+        version: waVersion,
+        auth: {
+            creds: state.creds,
+            keys: makeCacheableSignalKeyStore(state.keys, pino().child({ level: 'fatal' }))
+        },
+        logger: pino({ level: 'error' }),
+        browser: Browsers.macOS('Safari'),
+        markOnlineOnConnect: false,
+        printQRInTerminal: false,
+        msgRetryCounterCache,
+        connectTimeoutMs: 60000,
+        keepAliveIntervalMs: 10000,
+        generateHighQualityLinkPreview: true
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+
+    return { sock, state };
+}
+
 async function connector(rawNum, res) {
     return new Promise(async (resolve, reject) => {
         const sessionDir = './session';
 
-        // Start with a fresh auth state to avoid stale creds/key mismatches
+        // Fresh auth state to avoid stale creds/keys mismatches
         if (fs.existsSync(sessionDir)) {
             fs.rmSync(sessionDir, { recursive: true, force: true });
         }
         fs.mkdirSync(sessionDir, { recursive: true });
 
-        const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-        const { version: waVersion, isLatest } = await fetchLatestBaileysVersion();
-        console.log(`ℹ️ Using WA v${waVersion.join('.')}, isLatest: ${isLatest}`);
-
-        session = makeWASocket({
-            version: waVersion,
-            auth: {
-                creds: state.creds,
-                keys: makeCacheableSignalKeyStore(state.keys, pino().child({ level: 'fatal' }))
-            },
-            logger: pino({ level: 'error' }),
-            browser: Browsers.macOS('Safari'),
-            markOnlineOnConnect: false,
-            printQRInTerminal: false,
-            msgRetryCounterCache,
-            connectTimeoutMs: 60000,
-            keepAliveIntervalMs: 10000
-        });
-
         let isResolved = false;
         let connectionTimeout;
+        let restarting = false;
 
-        session.ev.on('creds.update', saveCreds);
+        const { sock: sessionSock, state } = await startSocket(sessionDir, rawNum, res);
+        session = sessionSock;
 
-        // AstroBridge-style: request pairing code right after socket creation
+        // AstroBridge-style: request pairing code immediately if not registered
         try {
             if (!session.authState.creds.registered) {
                 const phone = cleanNumber(rawNum);
-                if (phone.length < 10) {
-                    throw new Error('Invalid phone number');
-                }
-                // tiny delay to allow initial handshake
-                await delay(500);
+                if (phone.length < 10) throw new Error('Invalid phone number');
+
+                await delay(500); // brief handshake delay
                 const code = await session.requestPairingCode(phone);
                 const formatted = code?.slice(0, 4) + '-' + code?.slice(4);
 
@@ -96,6 +103,7 @@ async function connector(rawNum, res) {
                         instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Enter Code'
                     });
                 }
+                // Do not mark isResolved yet; allow connection lifecycle to continue.
             }
         } catch (error) {
             console.error('❌ Pairing code error:', error);
@@ -110,6 +118,7 @@ async function connector(rawNum, res) {
 
         session.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect } = update;
+            const status = lastDisconnect?.error?.output?.statusCode;
             console.log('🔌 Connection update:', connection);
 
             if (connection === 'open') {
@@ -156,37 +165,77 @@ async function connector(rawNum, res) {
                         });
                     }
                     reject(error);
-                } finally {
-                    setTimeout(() => {
-                        console.log('🧹 Cleaning up session directory...');
-                        if (fs.existsSync(sessionDir)) {
-                            fs.rmSync(sessionDir, { recursive: true, force: true });
-                            console.log('✅ Session directory cleaned up');
-                        }
-                        if (session) {
-                            session.end();
-                            console.log('🔚 Session ended');
-                        }
-                    }, 10000);
                 }
             } else if (connection === 'close') {
                 clearTimeout(connectionTimeout);
-                const reason = lastDisconnect?.error?.output?.statusCode;
-                console.log('❌ Connection closed, reason:', reason, lastDisconnect?.error?.message);
 
-                if (isResolved) return;
-                isResolved = true;
+                // Restart-required reasons (AstroBridge behavior)
+                const restartReasons = new Set([
+                    DisconnectReason.restartRequired,
+                    DisconnectReason.connectionLost,
+                    DisconnectReason.connectionClosed,
+                    DisconnectReason.connectionReplaced
+                ]);
 
-                if (!res.headersSent) {
+                // Reset-required reasons (need relogin)
+                const resetReasons = new Set([
+                    DisconnectReason.badSession,
+                    DisconnectReason.multideviceMismatch,
+                    DisconnectReason.loggedOut
+                ]);
+
+                console.log('❌ Connection closed, reason:', status, lastDisconnect?.error?.message);
+
+                if (restartReasons.has(status)) {
+                    // Do not treat as fatal; schedule a restart
+                    if (!restarting) {
+                        restarting = true;
+                        console.log('🔁 Restarting client due to stream error (515 or similar)...');
+                        await delay(3000);
+                        try {
+                            const restarted = await startSocket(sessionDir, rawNum, res);
+                            session = restarted.sock;
+                            restarting = false;
+                            // Note: we do not re-request the pairing code; user already has it.
+                        } catch (e) {
+                            console.error('❌ Failed to restart client:', e);
+                        }
+                    }
+                    // Do NOT reject if we have already sent the pairing code or a response
+                    if (!res.headersSent && !isResolved) {
+                        res.status(200).json({
+                            success: true,
+                            message: 'Client restarted after stream error. Use the previously provided pairing code.'
+                        });
+                        isResolved = true;
+                        resolve({ restarted: true });
+                    }
+                    return;
+                }
+
+                if (resetReasons.has(status)) {
+                    // Fatal: requires relogin
+                    if (!res.headersSent) {
+                        res.status(500).json({
+                            error: 'Session reset required. Please relogin and request a new pairing code.',
+                            reason: status
+                        });
+                    }
+                    return reject(new Error(`Connection reset: ${status}`));
+                }
+
+                // Other close reasons: if not already responded, send an error
+                if (!res.headersSent && !isResolved) {
                     let errorMessage = 'Connection failed';
-                    if (reason === 515) {
-                        errorMessage = 'Pairing code expired or was not used in time. Please try again.';
-                    } else if (reason === 401) {
+                    if (status === 515) {
+                        errorMessage = 'Stream errored (restart required). Client will attempt restart.';
+                    } else if (status === 401) {
                         errorMessage = 'Authentication failed. Please try again.';
                     }
-                    res.status(500).json({ error: errorMessage, reason });
+                    res.status(500).json({ error: errorMessage, reason: status });
+                    isResolved = true;
                 }
-                reject(new Error(`Connection closed: ${reason}`));
+                // Do not reject if we already gave the code; allow flow to continue.
             } else if (connection === 'connecting') {
                 if (!connectionTimeout) {
                     connectionTimeout = setTimeout(() => {
