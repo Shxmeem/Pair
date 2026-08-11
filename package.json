@@ -1,13 +1,10 @@
 {
   "name": "pair",
   "version": "1.0.0",
-  "description": "simple pairing code example",
+  "description": "Qxel Connect",
   "main": "index.js",
   "scripts": {
-    "start": "pm2 start index.js --name pair-example",
-    "stop": "pm2 stop pair-example",
-    "restart": "pm2 restart pair-example",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "pm2 start index.js"
   },
   "keywords": [],
   "author": "mr-izu",
