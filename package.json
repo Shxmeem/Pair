@@ -4,7 +4,7 @@
   "description": "Qxel Connect",
   "main": "index.js",
   "scripts": {
-    "start": "pm2 start index.js"
+    "start": "node index.js"
   },
   "keywords": [],
   "author": "mr-izu",
@@ -14,7 +14,6 @@
     "async-mutex": "^0.5.0",
     "express": "^5.2.1",
     "node-cache": "^5.1.2",
-    "pino": "^10.3.1",
-    "pm2": "^7.0.3"
+    "pino": "^10.3.1"
   }
 }
