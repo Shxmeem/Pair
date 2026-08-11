@@ -16,55 +16,14 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
           
-      - name: Run npm install
+      - name: Run npm install and push updates
         run: |
-          # Check if package.json exists
-          if [ ! -f "package.json" ]; then
-            echo "❌ package.json not found in the root directory"
-            exit 1
-          fi
-          
-          # Run npm install to update package-lock.json
           npm install
-          
-          # Verify package-lock.json was created/updated
-          if [ ! -f "package-lock.json" ]; then
-            echo "❌ package-lock.json was not created after npm install"
-            exit 1
-          fi
-          
-          echo "✅ npm install completed successfully"
-          
-      - name: Check for changes
-        id: check_changes
-        run: |
-          # Check if package-lock.json has changes
-          if git diff --quiet package-lock.json; then
-            echo "No changes in package-lock.json"
-            echo "has_changes=false" >> $GITHUB_OUTPUT
-          else
-            echo "Changes detected in package-lock.json"
-            echo "has_changes=true" >> $GITHUB_OUTPUT
-            # Show what changed
-            git diff package-lock.json --stat
-          fi
-          
-      - name: Commit and push changes
-        if: steps.check_changes.outputs.has_changes == 'true'
-        run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          
           git add package-lock.json
           git commit -m "chore: update package-lock.json via npm install"
           git push origin HEAD:master
-          
-          echo "✅ package-lock.json updated and pushed to master"
-          
-      - name: No changes message
-        if: steps.check_changes.outputs.has_changes == 'false'
-        run: |
-          echo "✅ No changes to package-lock.json"
