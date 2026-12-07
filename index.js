@@ -1,50 +1,74 @@
 const express = require('express');
 const fs = require('fs');
-const pino = require('pino');
-const NodeCache = require('node-cache');
-const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    delay,
-    Browsers,
-    makeCacheableSignalKeyStore,
-    DisconnectReason,
-    fetchLatestBaileysVersion
-} = require('baileys');
-const { Mutex } = require('async-mutex');
 const path = require('path');
+const { setTimeout: delay } = require('timers/promises');
 
 const app = express();
 const port = process.env.PORT || 3000;
 let session;
-const msgRetryCounterCache = new NodeCache();
-const mutex = new Mutex();
 
 app.use(express.static(path.join(__dirname, 'static')));
 app.use(express.json());
 
-function serializeAuthState(state) {
-    const serialized = JSON.parse(JSON.stringify(state, (key, value) => {
-        if (value && value.type === 'Buffer' && Array.isArray(value.data)) {
-            return { type: 'Buffer', data: Buffer.from(value.data).toString('base64') };
-        }
-        if (value instanceof Buffer) {
-            return { type: 'Buffer', data: value.toString('base64') };
-        }
-        return value;
-    }));
-    return serialized;
+// ---- Built-in replacements for node-cache / async-mutex / pino ----
+
+// Baileys only needs get/set/del/flushAll on its retry cache
+const msgRetryCounterCache = {
+    store: new Map(),
+    get(key) { return this.store.get(key); },
+    set(key, value) { this.store.set(key, value); },
+    del(key) { this.store.delete(key); },
+    flushAll() { this.store.clear(); }
+};
+
+// Simple promise-chain lock: one pairing at a time
+let lockTail = Promise.resolve();
+function acquireLock() {
+    let release;
+    const next = new Promise((r) => (release = r));
+    const prev = lockTail;
+    lockTail = prev.then(() => next);
+    return prev.then(() => release);
 }
+
+// Silent logger (Baileys requires an object with these methods)
+const noop = () => {};
+const silentLogger = {
+    level: 'silent',
+    child: () => silentLogger,
+    trace: noop,
+    debug: noop,
+    info: noop,
+    warn: noop,
+    error: noop,
+    fatal: noop
+};
+
+// -------------------------------------------------------------------
 
 function cleanNumber(num) {
     return (num || '').replace(/\D+/g, '');
 }
 
-async function startSocket(sessionDir, rawNum, res, isRestart = false) {
+let baileysPromise;
+function loadBaileys() {
+    // Dynamic import works for both CJS and ESM builds of baileys
+    return (baileysPromise ??= import('baileys'));
+}
+
+async function startSocket(sessionDir, isRestart = false) {
+    const {
+        default: makeWASocket,
+        useMultiFileAuthState,
+        Browsers,
+        makeCacheableSignalKeyStore,
+        fetchLatestBaileysVersion
+    } = await loadBaileys();
+
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
     const { version: waVersion, isLatest } = await fetchLatestBaileysVersion();
     console.log(`ℹ️ Using WA v${waVersion.join('.')}, isLatest: ${isLatest}`);
-    
+
     if (isRestart) {
         console.log('🔄 RESTARTING socket with existing session data...');
     }
@@ -53,9 +77,9 @@ async function startSocket(sessionDir, rawNum, res, isRestart = false) {
         version: waVersion,
         auth: {
             creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, pino().child({ level: 'fatal' }))
+            keys: makeCacheableSignalKeyStore(state.keys, silentLogger)
         },
-        logger: pino({ level: 'error' }),
+        logger: silentLogger,
         browser: Browsers.macOS('Safari'),
         markOnlineOnConnect: false,
         printQRInTerminal: false,
@@ -71,13 +95,13 @@ async function startSocket(sessionDir, rawNum, res, isRestart = false) {
 }
 
 async function connector(rawNum, res) {
+    const { DisconnectReason } = await loadBaileys();
+
     return new Promise(async (resolve, reject) => {
         const sessionDir = './session';
 
         // Fresh auth state to avoid stale creds/keys mismatches
-        if (fs.existsSync(sessionDir)) {
-            fs.rmSync(sessionDir, { recursive: true, force: true });
-        }
+        fs.rmSync(sessionDir, { recursive: true, force: true });
         fs.mkdirSync(sessionDir, { recursive: true });
 
         let isResolved = false;
@@ -86,17 +110,16 @@ async function connector(rawNum, res) {
         let pairingRequested = false;
         let hasSentPairingResponse = false;
 
-        const { sock: sessionSock, state } = await startSocket(sessionDir, rawNum, res);
+        const { sock: sessionSock, state } = await startSocket(sessionDir);
         session = sessionSock;
 
-        // AstroBridge-style: request pairing code immediately if not registered
         try {
             if (!state.creds.registered) {
                 const phone = cleanNumber(rawNum);
                 if (phone.length < 10) throw new Error('Invalid phone number');
 
                 await delay(2000); // Give time for connection
-                
+
                 console.log('📱 Requesting pairing code for:', phone);
                 const code = await session.requestPairingCode(phone);
                 const formatted = code?.slice(0, 4) + '-' + code?.slice(4);
@@ -125,46 +148,38 @@ async function connector(rawNum, res) {
             return reject(error);
         }
 
-        // Function to send creds.json and cleanup
         async function sendCredsAndDisconnect() {
             try {
                 console.log('📤 Preparing to send creds.json...');
-                
+
                 // Wait for credentials to be fully saved
                 await delay(3000);
-                
-                // Read the actual creds.json file
+
                 const credsPath = path.join(sessionDir, 'creds.json');
                 if (!fs.existsSync(credsPath)) {
                     throw new Error('creds.json file not found');
                 }
-                
-                const credsContent = fs.readFileSync(credsPath, 'utf8');
-                const credsJson = JSON.parse(credsContent);
-                
+
+                const credsJson = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+
                 console.log('📄 creds.json loaded successfully');
                 console.log('🔑 Keys in creds:', Object.keys(credsJson));
-                
-                // Send success message
+
                 await session.sendMessage(
                     session.user.id,
                     { text: '✅ Session authenticated successfully! Sending session data...' }
                 );
-                
+
                 await delay(1000);
-                
-                // Send the actual creds.json content as text
+
                 const sessionJSON = JSON.stringify(credsJson, null, 2);
                 await session.sendMessage(
                     session.user.id,
-                    { 
-                        text: `*Session Data:*\n\n\`\`\`json\n${sessionJSON}\n\`\`\`` 
-                    }
+                    { text: `*Session Data:*\n\n\`\`\`json\n${sessionJSON}\n\`\`\`` }
                 );
-                
+
                 console.log('📦 creds.json sent successfully');
-                
-                // Send via API response
+
                 if (!res.headersSent) {
                     res.json({
                         success: true,
@@ -172,26 +187,20 @@ async function connector(rawNum, res) {
                         message: 'Session generated successfully'
                     });
                 }
-                
+
                 isResolved = true;
                 resolve(credsJson);
-                
-                // Immediately disconnect
+
                 console.log('🔌 Disconnecting websocket...');
-                if (session) {
-                    session.end();
-                    console.log('✅ Websocket disconnected');
-                }
-                
-                // Cleanup session directory
+                session?.end();
+                console.log('✅ Websocket disconnected');
+
                 setTimeout(() => {
                     console.log('🧹 Cleaning up session directory...');
-                    if (fs.existsSync(sessionDir)) {
-                        fs.rmSync(sessionDir, { recursive: true, force: true });
-                        console.log('✅ Session directory cleaned up');
-                    }
+                    fs.rmSync(sessionDir, { recursive: true, force: true });
+                    console.log('✅ Session directory cleaned up');
                 }, 5000);
-                
+
             } catch (error) {
                 console.error('❌ Error sending creds.json:', error);
                 if (!res.headersSent) {
@@ -213,52 +222,43 @@ async function connector(rawNum, res) {
             if (connection === 'open') {
                 clearTimeout(connectionTimeout);
                 if (isResolved) return;
-                
+
                 console.log('✅ Connected successfully!');
-                
-                // Send creds.json and disconnect
                 await sendCredsAndDisconnect();
-                
+
             } else if (connection === 'close') {
                 clearTimeout(connectionTimeout);
-                
+
                 console.log('❌ Connection closed, reason:', status, lastDisconnect?.error?.message);
 
-                // Handle 515 error - this is NORMAL after user enters pairing code
+                // 515 is NORMAL after the user enters the pairing code
                 if (status === 515) {
                     console.log('🔄 515 Stream error detected - user entered pairing code, restarting...');
-                    
+
                     if (!restarting) {
                         restarting = true;
-                        
-                        // Wait for reconnect
                         await delay(5000);
-                        
+
                         try {
                             console.log('🔁 Attempting to reconnect with session...');
-                            
-                            // Restart with existing session data
-                            const restarted = await startSocket(sessionDir, rawNum, res, true);
+
+                            const restarted = await startSocket(sessionDir, true);
                             session = restarted.sock;
                             restarting = false;
-                            
+
                             console.log('✅ Reconnected, waiting for user authentication...');
-                            
-                            // Setup new listeners for the restarted socket
-                            session.ev.on('connection.update', async (newUpdate) => {
-                                const { connection: newConn } = newUpdate;
-                                
-                                if (newConn === 'open') {
+
+                            session.ev.on('connection.update', async ({ connection: newConn }) => {
+                                if (newConn === 'open' && !isResolved) {
                                     console.log('✅ User authenticated successfully!');
-                                    // Send creds.json and disconnect
                                     await sendCredsAndDisconnect();
                                 }
                             });
-                            
+
                         } catch (e) {
                             console.error('❌ Failed to restart client:', e);
                             restarting = false;
-                            
+
                             if (!res.headersSent && !isResolved) {
                                 res.status(500).json({
                                     error: 'Failed to reconnect after pairing',
@@ -268,11 +268,10 @@ async function connector(rawNum, res) {
                             }
                         }
                     }
-                    
+
                     return;
                 }
 
-                // Handle other disconnect reasons
                 const restartReasons = new Set([
                     DisconnectReason.restartRequired,
                     DisconnectReason.connectionLost,
@@ -292,7 +291,7 @@ async function connector(rawNum, res) {
                         console.log('🔁 Restarting client...');
                         await delay(3000);
                         try {
-                            const restarted = await startSocket(sessionDir, rawNum, res, true);
+                            const restarted = await startSocket(sessionDir, true);
                             session = restarted.sock;
                             restarting = false;
                         } catch (e) {
@@ -314,10 +313,9 @@ async function connector(rawNum, res) {
                 }
 
                 if (!res.headersSent && !isResolved && !hasSentPairingResponse) {
-                    let errorMessage = 'Connection failed';
-                    if (status === 401) {
-                        errorMessage = 'Authentication failed. Please try again.';
-                    }
+                    const errorMessage = status === 401
+                        ? 'Authentication failed. Please try again.'
+                        : 'Connection failed';
                     res.status(500).json({ error: errorMessage, reason: status });
                     isResolved = true;
                 }
@@ -325,15 +323,15 @@ async function connector(rawNum, res) {
                 if (qr && !pairingRequested && !hasSentPairingResponse) {
                     console.log('📟 QR code received');
                     if (!res.headersSent) {
-                        res.json({ 
-                            qr: qr,
+                        res.json({
+                            qr,
                             message: 'Scan the QR code with WhatsApp',
                             instructions: 'Open WhatsApp > Settings > Linked Devices > Link a Device > Scan QR Code'
                         });
                         hasSentPairingResponse = true;
                     }
                 }
-                
+
                 if (!connectionTimeout && !hasSentPairingResponse) {
                     connectionTimeout = setTimeout(() => {
                         if (isResolved) return;
@@ -352,26 +350,25 @@ async function connector(rawNum, res) {
 }
 
 app.get('/pair', async (req, res) => {
-    const Num = req.query.number || req.query.code;
-    if (!Num) {
+    const num = req.query.number || req.query.code;
+    if (!num) {
         return res.status(400).json({
             error: 'Phone number is required',
             example: '/pair?number=1234567890'
         });
     }
 
-    const cleanNum = cleanNumber(Num);
-    if (cleanNum.length < 10) {
+    if (cleanNumber(num).length < 10) {
         return res.status(400).json({
             error: 'Invalid phone number format',
             example: '1234567890 or +1234567890'
         });
     }
 
-    const release = await mutex.acquire();
+    const release = await acquireLock();
     try {
-        console.log(`🔐 Starting pairing process for: ${Num}`);
-        await connector(Num, res);
+        console.log(`🔐 Starting pairing process for: ${num}`);
+        await connector(num, res);
     } catch (error) {
         console.error('💥 Pairing error:', error);
         if (!res.headersSent) {
