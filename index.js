@@ -10,9 +10,6 @@ let session;
 app.use(express.static(path.join(__dirname, 'static')));
 app.use(express.json());
 
-// ---- Built-in replacements for node-cache / async-mutex / pino ----
-
-// Baileys only needs get/set/del/flushAll on its retry cache
 const msgRetryCounterCache = {
     store: new Map(),
     get(key) { return this.store.get(key); },
@@ -21,7 +18,6 @@ const msgRetryCounterCache = {
     flushAll() { this.store.clear(); }
 };
 
-// Simple promise-chain lock: one pairing at a time
 let lockTail = Promise.resolve();
 function acquireLock() {
     let release;
@@ -30,8 +26,6 @@ function acquireLock() {
     lockTail = prev.then(() => next);
     return prev.then(() => release);
 }
-
-// Silent logger (Baileys requires an object with these methods)
 const noop = () => {};
 const silentLogger = {
     level: 'silent',
@@ -44,15 +38,12 @@ const silentLogger = {
     fatal: noop
 };
 
-// -------------------------------------------------------------------
-
 function cleanNumber(num) {
     return (num || '').replace(/\D+/g, '');
 }
 
 let baileysPromise;
 function loadBaileys() {
-    // Dynamic import works for both CJS and ESM builds of baileys
     return (baileysPromise ??= import('baileys'));
 }
 
@@ -100,7 +91,6 @@ async function connector(rawNum, res) {
     return new Promise(async (resolve, reject) => {
         const sessionDir = './session';
 
-        // Fresh auth state to avoid stale creds/keys mismatches
         fs.rmSync(sessionDir, { recursive: true, force: true });
         fs.mkdirSync(sessionDir, { recursive: true });
 
@@ -118,7 +108,7 @@ async function connector(rawNum, res) {
                 const phone = cleanNumber(rawNum);
                 if (phone.length < 10) throw new Error('Invalid phone number');
 
-                await delay(2000); // Give time for connection
+                await delay(2000);
 
                 console.log('📱 Requesting pairing code for:', phone);
                 const code = await session.requestPairingCode(phone);
@@ -152,7 +142,6 @@ async function connector(rawNum, res) {
             try {
                 console.log('📤 Preparing to send creds.json...');
 
-                // Wait for credentials to be fully saved
                 await delay(3000);
 
                 const credsPath = path.join(sessionDir, 'creds.json');
@@ -230,8 +219,6 @@ async function connector(rawNum, res) {
                 clearTimeout(connectionTimeout);
 
                 console.log('❌ Connection closed, reason:', status, lastDisconnect?.error?.message);
-
-                // 515 is NORMAL after the user enters the pairing code
                 if (status === 515) {
                     console.log('🔄 515 Stream error detected - user entered pairing code, restarting...');
 
